@@ -122,3 +122,36 @@ jobs:
           gh release create "${{ steps.meta.outputs.tag }}" (Get-ChildItem release/*).FullName `
             --repo "${{ github.repository }}" --target "${{ github.sha }}" `
             --title "Survivor's Toolkit ${{ steps.meta.outputs.version }}" --notes-file release-notes.md @pre
+
+  website:
+    name: Rebuild website
+    # azraelsmods.com shows this app's version and download sizes from the latest release,
+    # read when the site builds, so start a mod-website build on Buildkite once the release
+    # is out (the same call 7d2d_mods makes after a mod release). An API-started build deploys.
+    needs: release
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Start a mod-website build on Buildkite
+        env:
+          BUILDKITE_TOKEN: ${{ secrets.BUILDKITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BUILDKITE_TOKEN}" ]; then
+            echo "::warning::BUILDKITE_TOKEN is not set, so the website was not rebuilt. It picks up this release on its next scheduled build."
+            exit 0
+          fi
+          BODY="$(jq -n --arg msg "${GITHUB_REPOSITORY} released ${GITHUB_REF_NAME}" \
+            '{commit: "HEAD", branch: "main", message: $msg}')"
+          if ! curl -fsS -X POST \
+            -H "Authorization: Bearer ${BUILDKITE_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$BODY" \
+            -o build.json \
+            "https://api.buildkite.com/v2/organizations/azraelgodking/pipelines/mod-website/builds"; then
+            echo "::warning::Buildkite did not accept the website build. Start it by hand or wait for the next scheduled build."
+            exit 0
+          fi
+          URL="$(jq -r '.web_url' build.json)"
+          echo "Website build: ${URL}"
+          echo "Website build started: ${URL}" >> "$GITHUB_STEP_SUMMARY"
