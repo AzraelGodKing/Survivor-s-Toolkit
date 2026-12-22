@@ -195,7 +195,7 @@ sealed class RestartsForm : Form
         Log(step.Describe);
         if (step.Step == RestartStep.StartAgain)
         {
-            if (!_startServer()) Log("! No dedicated server on this PC to start (Options > Dedicated server).");
+            if (!await Task.Run(_startServer)) Log("! No dedicated server on this PC to start (Options > Dedicated server).");
             return;
         }
         using var console = await TelnetConsole.ConnectAsync(_s.Telnet.Host, _s.Telnet.Port, Secrets.Unprotect(_s.Telnet.ProtectedPassword), ct);

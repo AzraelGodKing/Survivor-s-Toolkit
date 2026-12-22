@@ -3,6 +3,29 @@
 Each `## <version>` section is shown in the app once after it updates to that version (and all of them under
 **Options > About > What's new**), and the Release workflow uses it as the release's notes.
 
+## 0.4.1
+
+- **The server panel never gets stuck on a busy server.** The server's console also prints the server's log as it
+  happens, so on a busy server a command's answer could run on and on, and the panel stayed busy (and a scheduled
+  restart could stall before it shut the server down). An answer now stops after a few seconds at most.
+- **No more .NET crash dialog.** An error nothing expected is shown as a short message, the app carries on, and the
+  details go to `errors.log` in the settings folder.
+- **One change to the mods at a time.** While mods are being saved, installed, removed or read, Save to game, Undo
+  and Play wait (they are greyed out), so pressing Ctrl+S twice or saving during an install can't move the same
+  folders twice.
+- **Closing doesn't freeze.** Closing with unsaved ticks saves them in the background and then closes; closing while
+  mods are being moved waits for them, so no mod is left half moved.
+- **The game log follows smoothly.** Following a running game's log reads only what was added since the last look,
+  instead of the whole log every few seconds, and filters it in the background.
+- **Zipping server logs to share** happens in the background.
+- **No waits on a sleeping disk.** Finding the dedicated server (when the server panel or server log window opens,
+  the config buttons in Options, starting the server, scheduled restarts and saving the server's log at start-up) is
+  done in the background.
+- **Server sync's Stop works at once**, even part way through a file on a slow FTP server, and a transfer that stops
+  moving gives up after a minute instead of five.
+- Closing the server panel while it is still connecting no longer leaves the link open.
+- Checking mods for updates on GitHub skips a repository that doesn't answer, instead of failing the whole check.
+
 ## 0.4.0
 
 - **Setup.exe that updates like other desktop apps.** Each release now also has `SurvivorsToolkit-<version>-Setup.exe`

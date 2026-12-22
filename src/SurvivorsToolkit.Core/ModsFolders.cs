@@ -89,6 +89,14 @@ public sealed class FtpModsFolder : IModsFolder
     readonly string _root;
     readonly NetworkCredential _cred;
     readonly bool _tls;
+    /// <summary>The request in progress, so <see cref="Abort"/> can cut it off.</summary>
+    volatile FtpWebRequest? _current;
+
+    /// <summary>Cuts off the request in progress (Stop in server sync); it fails with a <see cref="WebException"/>.</summary>
+    public void Abort()
+    {
+        try { _current?.Abort(); } catch (Exception e) when (e is WebException or InvalidOperationException) { }
+    }
 
     public FtpModsFolder(string host, int port, string user, string password, string root, bool tls)
     {
@@ -119,6 +127,9 @@ public sealed class FtpModsFolder : IModsFolder
         r.UsePassive = true;
         r.KeepAlive = true;
         r.Timeout = 30000;
+        // A transfer that stops moving fails after a minute instead of the default five.
+        r.ReadWriteTimeout = 60000;
+        _current = r;
         return r;
     }
 

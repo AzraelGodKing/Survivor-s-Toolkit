@@ -10,15 +10,24 @@ namespace SurvivorsToolkit;
 static class ServerLogService
 {
     static CancellationTokenSource? _cts;
+    /// <summary>Counts starts and stops, so one that finishes its lookup late doesn't undo a newer one.</summary>
+    static int _starts;
     static bool _hooked;
 
     public static ServerLogWriter? Writer { get; private set; }
     public static string Status { get; private set; } = "Not saving the server's log.";
     public static bool Running => _cts != null;
 
-    /// <summary>Starts (or starts again with the settings as they are now). Returns why it can't, or null.</summary>
-    public static string? Start(AppSettings s, Func<ServerInstall?> localServer)
+    /// <summary>
+    /// Starts (or starts again with the settings as they are now). Returns why it can't, or null. The dedicated server
+    /// on this PC is looked for off the window's thread (Steam's library folders can be on a sleeping disk).
+    /// </summary>
+    public static async Task<string?> StartAsync(AppSettings s, Func<ServerInstall?> localServer)
     {
+        var start = ++_starts;
+        var server = s.ServerLogs.Source == ServerLogSource.Telnet ? null : await Task.Run(localServer);
+        // A newer start (or a stop) came while the server was looked for: that one wins.
+        if (start != _starts) return null;
         Stop();
         var plan = s.ServerLogs;
         if (!plan.Any) return "Tick errors, warnings or everything first.";
@@ -34,7 +43,7 @@ static class ServerLogService
         }
         else
         {
-            if (localServer() is not { } server) return "There is no dedicated server on this PC. Pick its folder in Options > Dedicated server, or save the log from the server's console instead.";
+            if (server == null) return "There is no dedicated server on this PC. Pick its folder in Options > Dedicated server, or save the log from the server's console instead.";
             follow = ct => ServerLogs.FollowFileAsync(writer, () => ServerLogs.NewestLog(server), Said, ct);
         }
         Writer = writer;
@@ -47,6 +56,7 @@ static class ServerLogService
 
     public static void Stop()
     {
+        _starts++;
         _cts?.Cancel();
         _cts = null;
         Writer?.Dispose();
@@ -120,8 +130,8 @@ sealed class ServerLogForm : Form
 
         var share = Card("Share", null,
             Row(Lbl("Day"), _days,
-                SmallBtn("Zip it to share", (_, _) => Share(days: 1)).Role(ThemeRole.Accent),
-                SmallBtn("Zip the last 7 days", (_, _) => Share(days: 7)),
+                SmallBtn("Zip it to share", async (_, _) => await ShareAsync(days: 1)).Role(ThemeRole.Accent),
+                SmallBtn("Zip the last 7 days", async (_, _) => await ShareAsync(days: 7)),
                 SmallBtn("Open its errors", (_, _) => OpenFile(ServerLogKind.Errors)),
                 SmallBtn("Open everything", (_, _) => OpenFile(ServerLogKind.Everything)),
                 SmallBtn("Open the folder", (_, _) => { Directory.CreateDirectory(_s.ServerLogs.FolderOrDefault); Ui.Open(this, _s.ServerLogs.FolderOrDefault); })),
@@ -178,37 +188,48 @@ sealed class ServerLogForm : Form
     }
 
     /// <summary>A change takes effect at once: saving starts again with it when it is running.</summary>
-    void Changed()
+    async void Changed()
     {
         if (_filling) return;
         Keep();
         ShowSource();
         FillDays();
-        if (ServerLogService.Running && ServerLogService.Start(_s, _localServer) is { } why) Error(this, why);
-        ShowState();
+        if (ServerLogService.Running && await ServerLogService.StartAsync(_s, _localServer) is { } why && !IsDisposed) Error(this, why);
+        if (!IsDisposed) ShowState();
     }
 
-    void ShowSource()
+    int _sourceShown;
+
+    /// <summary>Where the log comes from. The dedicated server on this PC is looked for off the window's thread.</summary>
+    async void ShowSource()
     {
+        var shown = ++_sourceShown;
         if (_source.SelectedIndex == 1)
+        {
             _sourceInfo.Text = _s.Telnet.IsSet && _s.Telnet.Host.Trim().Length > 0
                 ? $"The console at {_s.Telnet.Describe}, as set up in the server panel (SERVER). It prints the server's log as it happens."
                 : "The server's console isn't set up yet: open SERVER and fill in its address, port and password.";
-        else
-            _sourceInfo.Text = _localServer() is { } server
-                ? $"The newest output_log in {server.Folder}. A new file each time the server starts is followed too."
-                : "No dedicated server was found on this PC (Options > Dedicated server). For a hosted server, use its console.";
+            return;
+        }
+        _sourceInfo.Text = "Looking for the dedicated server on this PC...";
+        var server = await Task.Run(_localServer);
+        if (shown != _sourceShown || IsDisposed) return;
+        _sourceInfo.Text = server != null
+            ? $"The newest output_log in {server.Folder}. A new file each time the server starts is followed too."
+            : "No dedicated server was found on this PC (Options > Dedicated server). For a hosted server, use its console.";
     }
 
-    void StartStop()
+    async void StartStop()
     {
         if (ServerLogService.Running) ServerLogService.Stop();
         else
         {
             Keep();
-            if (ServerLogService.Start(_s, _localServer) is { } why) Error(this, why);
+            _startStop.Enabled = false;
+            try { if (await ServerLogService.StartAsync(_s, _localServer) is { } why && !IsDisposed) Error(this, why); }
+            finally { if (!IsDisposed) _startStop.Enabled = true; }
         }
-        ShowState();
+        if (!IsDisposed) ShowState();
     }
 
     void ShowState()
@@ -246,20 +267,35 @@ sealed class ServerLogForm : Form
         else if (_days.Items.Count > 0) _days.SelectedIndex = 0;
     }
 
-    void Share(int days)
+    bool _zipping;
+
+    /// <summary>Zips the picked day (or week) off the window's thread: a busy server's "everything" files can be big.</summary>
+    async Task ShareAsync(int days)
     {
+        if (_zipping) return;
         FillDays();
         if (_days.SelectedItem is not DayItem item) { Error(this, "There are no server log files yet. Start saving, and they appear here once the server writes to its log."); return; }
+        var folder = _s.ServerLogs.FolderOrDefault;
+        var wanted = Enumerable.Range(0, days).Select(i => item.Day.AddDays(-i)).ToList();
+        _zipping = true;
+        UseWaitCursor = true;
+        _status.Text = "Zipping the logs...";
         try
         {
-            var zip = ServerLogWriter.Zip(_s.ServerLogs.FolderOrDefault, Enumerable.Range(0, days).Select(i => item.Day.AddDays(-i)));
+            var zip = await Task.Run(() => ServerLogWriter.Zip(folder, wanted));
+            if (IsDisposed) return;
             try { Clipboard.SetFileDropList(new StringCollection { zip }); }
             catch (System.Runtime.InteropServices.ExternalException) { }
             try { System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{zip}\""); }
             catch (System.ComponentModel.Win32Exception) { }
             Info(this, $"Zipped to {zip}\n\nIt is on the clipboard: paste it into Discord, an email or a folder.");
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Error(this, "Couldn't zip the logs: " + e.Message); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { if (!IsDisposed) Error(this, "Couldn't zip the logs: " + e.Message); }
+        finally
+        {
+            _zipping = false;
+            if (!IsDisposed) UseWaitCursor = false;
+        }
     }
 
     void OpenFile(ServerLogKind kind)

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text.RegularExpressions;
@@ -42,11 +43,12 @@ public static partial class LogAnalysis
     /// Every line of the log with its entry's level, the mod its entry points at (the same way the groups pick one), and
     /// whether it is about XML patching, for the line view and its filters.
     /// </summary>
-    public static List<LogLine> Lines(IReadOnlyList<string> lines, IReadOnlyList<InstalledMod> mods)
+    /// <param name="from">Works out the lines from this index on only (where an entry starts), for a log that grew.</param>
+    public static List<LogLine> Lines(IReadOnlyList<string> lines, IReadOnlyList<InstalledMod> mods, int from = 0)
     {
         var clues = CluesFor(mods);
-        var result = new List<LogLine>(lines.Count);
-        var i = 0;
+        var result = new List<LogLine>(Math.Max(0, lines.Count - from));
+        var i = from;
         while (i < lines.Count)
         {
             var m = EntryRx().Match(lines[i]);
@@ -204,5 +206,80 @@ public static partial class LogAnalysis
         var list = new List<string>();
         while (r.ReadLine() is { } l) list.Add(l);
         return list;
+    }
+}
+
+/// <summary>
+/// Follows a game log as it grows: each <see cref="Update"/> reads only what was written since the last one, and works
+/// out the line view's lines again only from the last entry on (the one the new lines can still belong to). A running
+/// game's log can be tens of megabytes, so re-reading it whole every few seconds would keep the disk and CPU busy.
+/// Not thread-safe: one Update at a time, and the lists are read between Updates.
+/// </summary>
+public sealed class LogFollower
+{
+    readonly IReadOnlyList<InstalledMod> _mods;
+    readonly List<string> _raw = new();
+    readonly List<LogLine> _lines = new();
+    Decoder _decoder = new UTF8Encoding(false).GetDecoder();
+    long _at;
+    /// <summary>The last line read had no line end yet; the next read carries on with it.</summary>
+    bool _partialLast;
+
+    public LogFollower(IReadOnlyList<InstalledMod> mods) => _mods = mods;
+
+    /// <summary>The log being followed, or null before the first <see cref="Update"/>.</summary>
+    public string? Path { get; private set; }
+
+    /// <summary>Every line read so far.</summary>
+    public IReadOnlyList<string> Raw => _raw;
+
+    /// <summary>Every line as the line view shows it.</summary>
+    public IReadOnlyList<LogLine> Lines => _lines;
+
+    /// <summary>
+    /// Reads what was added to <paramref name="path"/> since the last call (all of it for another file, or for one that
+    /// got shorter, which the game started over). True when there is anything new.
+    /// </summary>
+    public bool Update(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (!string.Equals(path, Path, StringComparison.OrdinalIgnoreCase) || fs.Length < _at)
+        {
+            Path = path;
+            _raw.Clear();
+            _lines.Clear();
+            _at = 0;
+            _partialLast = false;
+            _decoder = new UTF8Encoding(false).GetDecoder();
+        }
+        if (fs.Length == _at) return false;
+
+        fs.Seek(_at, SeekOrigin.Begin);
+        var text = new StringBuilder();
+        var buffer = new byte[64 * 1024];
+        var chars = new char[Encoding.UTF8.GetMaxCharCount(buffer.Length)];
+        int read;
+        while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
+            text.Append(chars, 0, _decoder.GetChars(buffer, 0, read, chars, 0));
+        if (_at == 0 && text.Length > 0 && text[0] == '\uFEFF') text.Remove(0, 1);
+        _at = fs.Position;
+        if (text.Length == 0) return false;
+
+        // The new lines can still belong to the last entry (its stack trace), so it is worked out again with them.
+        var from = _lines.FindLastIndex(l => l.Start);
+        if (from < 0) from = 0;
+        if (_partialLast)
+        {
+            text.Insert(0, _raw[^1]);
+            _raw.RemoveAt(_raw.Count - 1);
+            _partialLast = false;
+        }
+        var parts = text.ToString().Split('\n');
+        for (var i = 0; i < parts.Length - 1; i++) _raw.Add(parts[i].TrimEnd('\r'));
+        if (parts[^1].Length > 0) { _raw.Add(parts[^1].TrimEnd('\r')); _partialLast = true; }
+
+        if (from < _lines.Count) _lines.RemoveRange(from, _lines.Count - from);
+        _lines.AddRange(LogAnalysis.Lines(_raw, _mods, from));
+        return true;
     }
 }

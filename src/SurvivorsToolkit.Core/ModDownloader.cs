@@ -185,6 +185,8 @@ public static class ModUpdates
             string json;
             try { json = await getJson($"https://api.github.com/repos/{repo.Key.Owner}/{repo.Key.Repo}/releases?per_page=100", ct).ConfigureAwait(false); }
             catch (HttpRequestException) { continue; }
+            // One repository that doesn't answer in time is skipped, not the whole check; a real Stop still stops it.
+            catch (TaskCanceledException) when (!ct.IsCancellationRequested) { continue; }
             var single = repo.Select(m => m.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1;
             foreach (var m in repo)
                 if (Newer(json, m, single) is { } u) updates.Add(u);

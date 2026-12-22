@@ -161,3 +161,34 @@ public class LogLinesTests
         Assert.Equal(new[] { 3, 4, 5 }, LogAnalysis.Filter(lines, null, LogLevel.Info, null, xmlOnly: true).Select(l => l.Number));
     }
 }
+
+public class LogFollowerTests
+{
+    [Fact]
+    public void ReadsOnlyWhatWasAddedAndKeepsStackTracesWithTheirEntry()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "st-follow-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, "output_log.txt");
+        try
+        {
+            var follower = new LogFollower(Array.Empty<InstalledMod>());
+            File.WriteAllText(file, "2024-07-29T20:47:41 21.590 INF Starting\n2024-07-29T20:47:42 21.600 ERR Broke\n  at Some");
+            Assert.True(follower.Update(file));
+            Assert.False(follower.Update(file));
+            File.AppendAllText(file, "Thing.Method ()\n  at Other ()\n2024-07-29T20:47:43 21.700 WRN Hmm\n");
+            Assert.True(follower.Update(file));
+
+            var whole = LogAnalysis.Lines(LogAnalysis.ReadLines(file), Array.Empty<InstalledMod>());
+            Assert.Equal(whole, follower.Lines);
+            Assert.Equal("  at SomeThing.Method ()", follower.Raw[2]);
+            Assert.Equal(LogLevel.Error, follower.Lines[3].Level);
+
+            // The game started a new log over the old one: read from the top again.
+            File.WriteAllText(file, "2024-07-30T10:00:00 1.000 INF New\n");
+            Assert.True(follower.Update(file));
+            Assert.Single(follower.Lines);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+}

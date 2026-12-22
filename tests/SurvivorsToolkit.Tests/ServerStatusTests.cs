@@ -165,4 +165,44 @@ public class TelnetTests
         Assert.True(new TelnetTarget().IsSet);
         Assert.Equal("127.0.0.1:8081", new TelnetTarget().Describe);
     }
+
+    [Fact]
+    public async Task AnAnswerEndsEvenWhenTheServerNeverGoesQuiet()
+    {
+        // The console prints the server's log as it happens: a busy server keeps talking after the answer.
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var stop = new CancellationTokenSource();
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            await stream.WriteAsync(System.Text.Encoding.UTF8.GetBytes("*** Connected with 7DTD server.\r\n"));
+            var buffer = new byte[256];
+            await stream.ReadAsync(buffer);
+            try
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    await stream.WriteAsync(System.Text.Encoding.UTF8.GetBytes("INF Chunk saved\r\n"));
+                    await Task.Delay(100);
+                }
+            }
+            catch (IOException) { }
+        });
+        try
+        {
+            using var console = await TelnetConsole.ConnectAsync("127.0.0.1", port, "");
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var answer = await console.SendAsync("gettime", CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Contains("Chunk saved", answer);
+            Assert.True(watch.Elapsed < TelnetConsole.MaxAnswer + TimeSpan.FromSeconds(3), $"took {watch.Elapsed}");
+        }
+        finally
+        {
+            stop.Cancel();
+            listener.Stop();
+        }
+    }
 }

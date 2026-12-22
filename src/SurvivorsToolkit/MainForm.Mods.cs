@@ -166,8 +166,43 @@ public sealed partial class MainForm
     async Task ScanAsync()
     {
         if (_busy) return;
-        _busy = true;
-        UseWaitCursor = true;
+        SetBusy(true);
+        try { await ScanCoreAsync(); }
+        finally { SetBusy(false); }
+    }
+
+    /// <summary>
+    /// Marks the mods as being moved or read (or not): one piece of that work at a time, so a second click can't move
+    /// the same folders while the first is still at it. The buttons that change or use the folders wait meanwhile.
+    /// </summary>
+    void SetBusy(bool busy)
+    {
+        _busy = busy;
+        UseWaitCursor = busy;
+        UpdateButtons();
+        if (!busy && _closeWhenIdle) { _closeWhenIdle = false; BeginInvoke(Close); }
+    }
+
+    /// <summary>Set when the window was asked to close while the mods were being moved: it closes once they are.</summary>
+    bool _closeWhenIdle;
+
+    void UpdateButtons()
+    {
+        _save.Enabled = _undo.Enabled = _dirty && _bisect == null && !_busy && _scan != null;
+        _play.Enabled = _scan != null && !_busy;
+    }
+
+    /// <summary>True, and says so, while the mods are being moved or read.</summary>
+    bool StillWorking()
+    {
+        if (!_busy) return false;
+        ShowNote("Still working on the mods. Try again in a moment.", Tone.Info);
+        return true;
+    }
+
+    /// <summary>Reads every Mods folder again; the caller holds <see cref="SetBusy"/>.</summary>
+    async Task ScanCoreAsync()
+    {
         try
         {
             var (gameFolder, userDataFolder) = (_s.GameFolder, _s.UserDataFolder);
@@ -207,11 +242,6 @@ public sealed partial class MainForm
             FillModlists();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Error(this, "Couldn't read the Mods folders: " + e.Message); }
-        finally
-        {
-            _busy = false;
-            UseWaitCursor = false;
-        }
     }
 
     HashSet<string> EnabledOnDisk() => _scan?.Mods.Where(m => m.Enabled).Select(m => m.Id).ToHashSet() ?? new();
@@ -315,15 +345,14 @@ public sealed partial class MainForm
             _found.Clear();
             _problems.Items.Clear();
             _problemCount.Text = "";
-            _save.Enabled = _undo.Enabled = _play.Enabled = false;
+            UpdateButtons();
             ShowDetails();
             return;
         }
         var on = _scan.Mods.Count(m => _enabled.Contains(m.Id) && !m.Locked);
         var code = _scan.Mods.Count(m => _enabled.Contains(m.Id) && !m.Locked && m.HasCode);
         _count.Text = $"{on} of {_scan.Mods.Count(m => !m.Locked)} enabled{(code > 0 ? $", {code} with code" : "")}{(_dirty ? "  ·  not saved" : "")}";
-        _save.Enabled = _undo.Enabled = _dirty && _bisect == null;
-        _play.Enabled = true;
+        UpdateButtons();
 
         // Refilling the list (the filter, a sort, a colour) doesn't change the problems; only the ticks, the scan and EAC do.
         if (_checked.Scan == _scan && _checked.Eac == _s.Eac && _checked.Enabled.SetEquals(_enabled)) { ShowDetails(); return; }
@@ -468,7 +497,7 @@ public sealed partial class MainForm
 
     async Task SaveAndRescanAsync()
     {
-        if (!_dirty) return;
+        if (!_dirty || StillWorking()) return;
         await SaveToGameAsync();
         await ScanAsync();
     }
@@ -479,11 +508,17 @@ public sealed partial class MainForm
     /// </summary>
     async Task<bool> SaveToGameAsync()
     {
-        if (_scan == null || !CanChangeFiles()) return false;
+        if (_scan == null || StillWorking() || !CanChangeFiles()) return false;
+        SetBusy(true);
+        try { return await SaveToGameCoreAsync(); }
+        finally { SetBusy(false); }
+    }
+
+    /// <summary><see cref="SaveToGameAsync"/> for work that already holds <see cref="SetBusy"/>.</summary>
+    async Task<bool> SaveToGameCoreAsync()
+    {
+        if (_scan == null) return false;
         var (scan, enabled, backup) = (_scan, new HashSet<string>(_enabled), _s.BackupSaveBeforeModChange && _bisect == null);
-        var wasBusy = _busy;
-        _busy = true;
-        UseWaitCursor = true;
         try
         {
             var backupError = await Task.Run(() =>
@@ -506,29 +541,19 @@ public sealed partial class MainForm
             Error(this, "Not every mod could be moved: " + e.Message + "\n\nThe list is read again to show where each mod is now.");
             return false;
         }
-        finally
-        {
-            _busy = wasBusy;
-            UseWaitCursor = false;
-        }
     }
 
-    /// <summary>Moves the folders to match the ticks while the window waits, for when it is closing. False when nothing could be saved.</summary>
-    bool SaveToGame()
+    /// <summary>
+    /// Closing with unsaved ticks: the folders are moved in the background while the window stays responsive, and it
+    /// closes once they are. When they couldn't all be moved it stays open, so the list shows where each mod is now.
+    /// </summary>
+    async Task SaveThenCloseAsync()
     {
-        if (_scan == null || !CanChangeFiles()) return false;
-        try
-        {
-            if (_s.BackupSaveBeforeModChange && _bisect == null && ModLibrary.Changes(_scan, _enabled).Count > 0) BackUpSave();
-            ModLibrary.Apply(_scan, _enabled);
-            _dirty = false;
-            return true;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            Error(this, "Not every mod could be moved: " + e.Message + "\n\nThe list is read again to show where each mod is now.");
-            return false;
-        }
+        ShowNote("Saving your changes to the game, then closing...", Tone.Info);
+        if (await SaveToGameAsync()) { Close(); return; }
+        _restartAfterUpdate = false;
+        ShowNote("", Tone.Normal);
+        await ScanAsync();
     }
 
     void PickArchive()
@@ -540,32 +565,43 @@ public sealed partial class MainForm
     async Task InstallAsync(string[] paths)
     {
         if (_scan == null) { Error(this, "Find the game first (Game folder...)."); return; }
-        if (!CanChangeFiles()) return;
-        if (_dirty && !await SaveToGameAsync()) return;
-        if (_scan == null) return;
+        if (StillWorking() || !CanChangeFiles()) return;
         var lines = new List<string>();
-        var target = _s.InstallToUserData ? _scan.Install.UserMods : _scan.Install.GameMods;
-        if (_s.BackupSaveBeforeModChange && await BackUpSaveAsync() is { } saved) lines.Add("Newest save backed up to " + saved);
-        var store = SettingsStore;
-        foreach (var p in paths)
+        SetBusy(true);
+        try
         {
-            try
+            if (_dirty)
             {
-                var scan = _scan;
-                if (scan == null) break;
-                var done = await Task.Run(() => ModInstaller.Install(p, scan, target, AppSettings.BackupFolder).Select(d => (d, Kept: store.Restore(d.Key, d.Folder))).ToList());
-                foreach (var (d, kept) in done)
-                {
-                    lines.Add((d.Replaced != null ? "Updated " : "Installed ") + d.Name + (d.Replaced != null ? " (the old copy is zipped in the mod backups)" : "")
-                        + (kept.Count > 0 ? $"; your settings put back in {string.Join(", ", kept)}" : ""));
-                }
-                await ScanAsync();
+                if (!await SaveToGameCoreAsync()) return;
+                // The folders just moved: install against where the mods are now.
+                await ScanCoreAsync();
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or FormatException)
+            if (_scan == null) return;
+            var target = _s.InstallToUserData ? _scan.Install.UserMods : _scan.Install.GameMods;
+            if (_s.BackupSaveBeforeModChange && await BackUpSaveAsync() is { } saved) lines.Add("Newest save backed up to " + saved);
+            UseWaitCursor = true;
+            var store = SettingsStore;
+            foreach (var p in paths)
             {
-                lines.Add($"{Path.GetFileName(p)}: {e.Message}");
+                try
+                {
+                    var scan = _scan;
+                    if (scan == null) break;
+                    var done = await Task.Run(() => ModInstaller.Install(p, scan, target, AppSettings.BackupFolder).Select(d => (d, Kept: store.Restore(d.Key, d.Folder))).ToList());
+                    foreach (var (d, kept) in done)
+                    {
+                        lines.Add((d.Replaced != null ? "Updated " : "Installed ") + d.Name + (d.Replaced != null ? " (the old copy is zipped in the mod backups)" : "")
+                            + (kept.Count > 0 ? $"; your settings put back in {string.Join(", ", kept)}" : ""));
+                    }
+                    await ScanCoreAsync();
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or FormatException)
+                {
+                    lines.Add($"{Path.GetFileName(p)}: {e.Message}");
+                }
             }
         }
+        finally { SetBusy(false); }
         ShowNote(string.Join("\n", lines), lines.Any(l => l.Contains(": ")) ? Tone.Warn : Tone.Ok);
     }
 
@@ -584,6 +620,7 @@ public sealed partial class MainForm
     {
         if (_scan == null) { Error(this, "Find the game first (Game folder...)."); return; }
         if (_downloading) { Info(this, "A download is already running."); return; }
+        if (StillWorking()) return;
         if (!ModDownloader.IsLink(link)) { Error(this, $"{link} is not an http or https link."); return; }
         if (!CanChangeFiles()) return;
         _downloading = true;
@@ -644,13 +681,21 @@ public sealed partial class MainForm
 
     async Task UninstallAsync(InstalledMod m)
     {
-        if (m.Locked || !CanChangeFiles()) return;
+        if (m.Locked || StillWorking() || !CanChangeFiles()) return;
         if (!Confirm(this, $"Uninstall {m.DisplayName}? Its folder goes to the Recycle Bin.\n\n{m.Folder}")) return;
         // A big mod takes a while to go to the Recycle Bin; the shell's own dialogs need a thread of their own.
-        try { UseWaitCursor = true; await Ui.RunSta(() => FileSystem.DeleteDirectory(m.Folder, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin)); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OperationCanceledException) { Error(this, $"Couldn't remove {m.FolderName}: {e.Message}"); }
-        finally { UseWaitCursor = false; }
-        await ScanAsync();
+        SetBusy(true);
+        try
+        {
+            await Ui.RunSta(() => FileSystem.DeleteDirectory(m.Folder, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin));
+            await ScanCoreAsync();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            Error(this, $"Couldn't remove {m.FolderName}: {e.Message}");
+            await ScanCoreAsync();
+        }
+        finally { SetBusy(false); }
     }
 
     async Task FixAsync()
@@ -668,16 +713,16 @@ public sealed partial class MainForm
 
     async Task FixNestedAsync(InstalledMod m)
     {
-        if (!CanChangeFiles()) return;
+        if (StillWorking() || !CanChangeFiles()) return;
+        SetBusy(true);
         try
         {
-            UseWaitCursor = true;
             var now = await Task.Run(() => ModLibrary.FixNested(m, AppSettings.BackupFolder));
             ShowNote($"Moved {Path.GetFileName(now)} up a level: it is now {now}", Tone.Ok);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Error(this, e.Message); }
-        finally { UseWaitCursor = false; }
-        await ScanAsync();
+        try { await ScanCoreAsync(); }
+        finally { SetBusy(false); }
     }
 
     void ShowNote(string text, Tone tone)
@@ -689,24 +734,7 @@ public sealed partial class MainForm
 
     // ------------------------------------------------------------ playing and the log
 
-    /// <summary>Backs up the newest save before mods change (Options > Play); says so when it can't. Returns the zip, or null.</summary>
-    string? BackUpSave()
-    {
-        if (_scan == null) return null;
-        try
-        {
-            UseWaitCursor = true;
-            return Saves.BackupNewest(_scan.Install, AppSettings.SaveBackupFolder);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            Error(this, "Couldn't back up the newest save: " + e.Message + "\n\nThe mods are changed anyway.");
-            return null;
-        }
-        finally { UseWaitCursor = false; }
-    }
-
-    /// <summary><see cref="BackUpSave"/> off the window's thread: a save can be hundreds of MB to zip.</summary>
+    /// <summary>Backs up the newest save before mods change (Options > Play), off the window's thread: a save can be hundreds of MB to zip. Returns the zip, or null.</summary>
     async Task<string?> BackUpSaveAsync()
     {
         if (_scan == null) return null;
@@ -737,18 +765,18 @@ public sealed partial class MainForm
         menu.Items.Add(new ToolStripMenuItem("Play with EasyAntiCheat", null, async (_, _) => await PlayAsync(watch: false, EacMode.On)) { Enabled = _scan != null });
         menu.Items.Add(new ToolStripMenuItem("Play without EasyAntiCheat", null, async (_, _) => await PlayAsync(watch: false, EacMode.Off)) { Enabled = _scan != null });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("Start the dedicated server", null, (_, _) => StartServer()) { Enabled = server != null, ToolTipText = server == null ? "No dedicated server found (Options > Dedicated server)" : server.Folder });
+        menu.Items.Add(new ToolStripMenuItem("Start the dedicated server", null, async (_, _) => await StartServerAsync(server!)) { Enabled = server != null, ToolTipText = server == null ? "No dedicated server found (Options > Dedicated server)" : server.Folder });
         menu.Items.Add(new ToolStripMenuItem($"Open {_s.ServerConfigFile}", null, (_, _) => Ui.Open(this, server!.ConfigPath(_s.ServerConfigFile))) { Enabled = hasConfig });
         menu.Items.Add(new ToolStripMenuItem("Open the server's Mods folder", null, (_, _) => { Directory.CreateDirectory(server!.Mods); Ui.Open(this, server.Mods); }) { Enabled = server != null });
         return menu;
     }
 
-    void StartServer()
+    /// <summary>Starts the server the Play menu found; backing up its config and starting it is done off the window's thread.</summary>
+    async Task StartServerAsync(ServerInstall server)
     {
-        if (_scan == null || DedicatedServer.Find(_steam, _s.ServerFolder, _scan.Install) is not { } server) return;
         try
         {
-            var backup = GameRunner.StartServer(server, _s);
+            var backup = await Task.Run(() => GameRunner.StartServer(server, _s));
             ShowNote($"Starting the dedicated server ({server.Folder}).{(backup != null ? $" {_s.ServerConfigFile} backed up to {backup}" : "")}", Tone.Ok);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { Error(this, "Couldn't start the server: " + e.Message); }
@@ -766,6 +794,7 @@ public sealed partial class MainForm
     async Task PlayAsync(bool watch, EacMode? eac = null)
     {
         if (_scan == null) { Error(this, "Find the game first (Game folder...)."); return; }
+        if (StillWorking()) return;
         if (GameRunner.IsRunning()) { Error(this, "7 Days to Die is already running."); return; }
         if (_dirty)
         {
@@ -883,7 +912,7 @@ public sealed partial class MainForm
 
     async Task<bool> TrySwitchAsync(Modlist list)
     {
-        if (_scan == null || !CanChangeFiles()) return false;
+        if (_scan == null || StillWorking() || !CanChangeFiles()) return false;
         if (_dirty && !Confirm(this, $"Your ticks aren't saved to the game. Switch to \"{list.Name}\" anyway? They are lost (Ctrl+Z brings them back).")) return false;
         var (_, missing) = list.Match(_scan);
         if (missing.Count > 0 && !Confirm(this, $"{missing.Count} mod{(missing.Count == 1 ? " in this profile isn't" : "s in this profile aren't")} installed:\n\n{string.Join("\n", missing.Take(15).Select(e => "  " + (e.DisplayName ?? e.Name)))}{(missing.Count > 15 ? "\n  ..." : "")}\n\nSwitch anyway, with the rest?")) return false;
@@ -1093,7 +1122,7 @@ public sealed partial class MainForm
 
     async Task BisectStartAsync()
     {
-        if (_scan == null || !CanChangeFiles()) return;
+        if (_scan == null || StillWorking() || !CanChangeFiles()) return;
         if (_dirty && !await SaveToGameAsync()) return;
         await ScanAsync();
         if (_scan == null) return;
@@ -1120,7 +1149,7 @@ public sealed partial class MainForm
 
     async Task BisectAnswerAsync(bool problemHappened)
     {
-        if (_bisect == null) return;
+        if (_bisect == null || StillWorking()) return;
         if (!CanChangeFiles()) return;
         _bisect.Answer(problemHappened);
         if (_bisect.Done) await BisectStopAsync(_bisect.Culprit);
@@ -1129,7 +1158,7 @@ public sealed partial class MainForm
 
     async Task BisectStopAsync(string? culprit)
     {
-        if (_bisect == null || _scan == null || !CanChangeFiles()) return;
+        if (_bisect == null || _scan == null || StillWorking() || !CanChangeFiles()) return;
         _enabled = _bisect.Original.ToHashSet();
         _bisect = null;
         _bisectBar.Visible = false;
