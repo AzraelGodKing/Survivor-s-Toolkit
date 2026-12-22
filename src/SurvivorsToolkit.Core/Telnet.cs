@@ -47,6 +47,11 @@ public sealed class TelnetConsole : IServerConsole, IServerLogStream
     public static TimeSpan Quiet { get; set; } = TimeSpan.FromMilliseconds(400);
     /// <summary>The longest wait for the first byte of an answer.</summary>
     public static TimeSpan Timeout { get; set; } = TimeSpan.FromSeconds(10);
+    /// <summary>
+    /// The longest an answer is read for once it has started. The console also prints the server's log as it happens,
+    /// so on a busy server it may never go quiet; without this a command would never finish.
+    /// </summary>
+    public static TimeSpan MaxAnswer { get; set; } = TimeSpan.FromSeconds(5);
 
     readonly TcpClient _client;
     readonly NetworkStream _stream;
@@ -153,13 +158,21 @@ public sealed class TelnetConsole : IServerConsole, IServerLogStream
     async Task<string> ReadAsync(CancellationToken ct)
     {
         var bytes = new List<byte>();
+        System.Diagnostics.Stopwatch? answering = null;
         while (true)
         {
+            var limit = Timeout;
+            if (answering != null)
+            {
+                var left = MaxAnswer - answering.Elapsed;
+                if (left <= TimeSpan.Zero) break;
+                limit = left < Quiet ? left : Quiet;
+            }
             int read;
             try
             {
                 using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                wait.CancelAfter(bytes.Count == 0 ? Timeout : Quiet);
+                wait.CancelAfter(limit);
                 read = await _stream.ReadAsync(_buffer, wait.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -174,6 +187,7 @@ public sealed class TelnetConsole : IServerConsole, IServerLogStream
             }
             if (read == 0) break;
             bytes.AddRange(_buffer.Take(read));
+            answering ??= System.Diagnostics.Stopwatch.StartNew();
         }
         return Encoding.UTF8.GetString(Strip(bytes).ToArray());
     }

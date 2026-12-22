@@ -26,6 +26,7 @@ static class Program
             return Cli.Run(args, o, settings);
         }
 
+        ErrorReport.Install();
         ApplicationConfiguration.Initialize();
         Theme.TextScale = settings.TextScale is >= 1f and <= 2f ? settings.TextScale : 1f;
         Theme.Set(settings.Theme);

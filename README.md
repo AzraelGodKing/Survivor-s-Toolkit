@@ -167,7 +167,9 @@ All three update themselves (see **Updates** below).
   read. Turn the check off, or **Check now**, under **Options > About**. A copy that can't update itself (a folder
   it can't write to, or `dotnet run`) offers **Download** through the browser instead.
 
-Settings, profiles (the `modlists` folder), backups and server logs are in `%LocalAppData%\SurvivorsToolkit`.
+Settings, profiles (the `modlists` folder), backups and server logs are in `%LocalAppData%\SurvivorsToolkit`. If something
+unexpected goes wrong, the app says so in a short message and carries on, and the details go to `errors.log` in
+the same folder, ready to send to the author.
 
 ## Command line
 

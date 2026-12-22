@@ -163,13 +163,15 @@ sealed class ServerForm : Form
             var items = await Task.Run(() =>
             {
                 using var server = target.Open(password);
+                // Stop cuts off an FTP request that is waiting on a slow or stalled server, not only between files.
+                using var stop = ct.Register(() => (server as FtpModsFolder)?.Abort());
                 return ServerSync.Compare(wanted, _scan.Mods, _side, server, progress, ct);
             }, ct);
             FillList(items);
             var send = items.Count(i => i.OnByDefault);
             _status.Text = $"{where}: {send} to send, {items.Count(i => i.Action == SyncAction.Same)} the same, {items.Count(i => i.Action == SyncAction.Remove)} could be removed";
         }
-        catch (OperationCanceledException) { _status.Text = "Stopped."; }
+        catch (Exception e) when (e is OperationCanceledException || ct.IsCancellationRequested) { _status.Text = "Stopped."; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Net.WebException or InvalidOperationException or UriFormatException)
         {
             _status.Text = "Couldn't read the server.";
@@ -246,6 +248,7 @@ sealed class ServerForm : Form
             var r = await Task.Run(() =>
             {
                 using var server = target.Open(password);
+                using var stop = ct.Register(() => (server as FtpModsFolder)?.Abort());
                 return ServerSync.Push(picked, server, progress, ct);
             }, ct);
             _cts.Dispose();
@@ -255,7 +258,7 @@ sealed class ServerForm : Form
             _status.Text = $"Pushed: {r.Sent} file{(r.Sent == 1 ? "" : "s")} sent ({Display.Size(r.Bytes)}), {r.Deleted} removed{(r.ModsRemoved > 0 ? $", {r.ModsRemoved} mod{(r.ModsRemoved == 1 ? "" : "s")} removed" : "")}. Restart the server to load them.";
             return;
         }
-        catch (OperationCanceledException) { _status.Text = "Stopped part way; press Compare to see where it got to."; }
+        catch (Exception e) when (e is OperationCanceledException || ct.IsCancellationRequested) { _status.Text = "Stopped part way; press Compare to see where it got to."; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Net.WebException or InvalidOperationException)
         {
             _status.Text = "The push stopped with an error.";

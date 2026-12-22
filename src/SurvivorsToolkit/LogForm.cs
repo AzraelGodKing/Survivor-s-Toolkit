@@ -27,7 +27,9 @@ sealed class LogForm : Form
     List<LogLine> _all = new();
     List<LogLine> _shown = new();
     string? _path;
-    long _lastSize = -1;
+    /// <summary>Reads only what the game added since the last read; one read at a time (see <see cref="Read"/>).</summary>
+    readonly LogFollower _follower;
+    readonly List<InstalledMod> _enabled;
 
     /// <param name="modFilter">Opens on every line, filtered to this mod (an <see cref="InstalledMod.Id"/>).</param>
     public LogForm(LibraryScan scan, bool follow, Action<string> selectMod, string? modFilter = null)
@@ -35,6 +37,8 @@ sealed class LogForm : Form
         _scan = scan;
         _selectMod = selectMod;
         _mods = scan.Mods.Where(m => m.Enabled && !m.Locked).OrderBy(m => m.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+        _enabled = scan.Mods.Where(m => m.Enabled).ToList();
+        _follower = new LogFollower(_enabled);
         Text = "Game log - Survivor's Toolkit";
         Font = Theme.BodyFont;
         Size = new Size(1100, 720);
@@ -128,28 +132,31 @@ sealed class LogForm : Form
 
     async Task ReadAsync(bool force)
     {
-        var install = _scan.Install;
-        var enabled = _scan.Mods.Where(m => m.Enabled).ToList();
-        var path = await Task.Run(() => SevenDays.LatestLog(install));
-        if (IsDisposed) return;
-        if (path == null) { _status.Text = "Waiting for the game to write its log..."; return; }
-        long size;
-        try { size = new FileInfo(path).Length; } catch (IOException) { return; }
-        if (!force && path == _path && size == _lastSize) return;
-        List<LogGroup> groups;
+        var (install, enabled, follower) = (_scan.Install, _enabled, _follower);
+        var filter = EveryLine ? CurrentFilter() : null;
+        string? path;
+        List<LogGroup>? groups = null;
+        List<LogLine>? all = null, shown = null;
         try
         {
-            (groups, var all) = await Task.Run(() =>
+            // Finding the log, reading what is new, sorting it out and filtering it are all done off the window's
+            // thread; a log that hasn't grown since the last tick is left as it is.
+            (path, groups, all, shown) = await Task.Run<(string?, List<LogGroup>?, List<LogLine>?, List<LogLine>?)>(() =>
             {
-                var lines = LogAnalysis.ReadLines(path);
-                return (LogAnalysis.Analyze(lines, enabled), LogAnalysis.Lines(lines, enabled));
+                var path = SevenDays.LatestLog(install);
+                if (path == null || (!follower.Update(path) && !force)) return (path, null, null, null);
+                var groups = LogAnalysis.Analyze(follower.Raw, enabled);
+                var all = follower.Lines.ToList();
+                var shown = filter is { } f ? LogAnalysis.Filter(all, f.ModId, f.Level, f.Find, f.XmlOnly) : null;
+                return (path, groups, all, shown);
             });
-            _all = all;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { if (!IsDisposed) _status.Text = "Couldn't read the log: " + e.Message; return; }
         if (IsDisposed) return;
+        if (path == null) { _status.Text = "Waiting for the game to write its log..."; return; }
+        if (groups == null || all == null) return;
         _path = path;
-        _lastSize = size;
+        _all = all;
 
         var selected = _groups.SelectedItems.Count > 0 ? (_groups.SelectedItems[0].Tag as LogGroup)?.Message : null;
         _groups.BeginUpdate();
@@ -169,8 +176,16 @@ sealed class LogForm : Form
         if (groups.Count == 0 && !EveryLine) _detail.Text = "No errors or warnings in this log.";
         _errors = groups.Where(g => g.Severity == Severity.Error).Sum(g => g.Count);
         _warnings = groups.Where(g => g.Severity == Severity.Warning).Sum(g => g.Count);
-        ApplyFilter(follow: true);
+        // The filters may have changed while the log was read; then it is filtered again here.
+        ApplyFilter(follow: true, shown: filter == CurrentFilter() ? shown : null);
     }
+
+    sealed record LineFilter(string? ModId, LogLevel Level, string Find, bool XmlOnly);
+
+    LineFilter CurrentFilter() => new(
+        _mod.SelectedIndex > 0 ? _mods[_mod.SelectedIndex - 1].Id : null,
+        _level.SelectedIndex switch { 1 => LogLevel.Warning, 2 => LogLevel.Error, _ => LogLevel.Info },
+        _find.Text, _xmlOnly.Checked);
 
     int _errors, _warnings;
 
@@ -182,13 +197,13 @@ sealed class LogForm : Form
     }
 
     /// <param name="follow">After a re-read: stay at the end when the view was at the end.</param>
-    void ApplyFilter(bool follow = false)
+    /// <param name="shown">The lines already filtered (off the window's thread, with the read), or null to filter here.</param>
+    void ApplyFilter(bool follow = false, List<LogLine>? shown = null)
     {
         if (!EveryLine) { UpdateStatus(); return; }
         var atEnd = _shown.Count == 0 || _lines.TopItem == null || _lines.TopItem.Index + _lines.ClientSize.Height / Math.Max(1, _lines.Font.Height + 4) >= _shown.Count - 1;
-        var modId = _mod.SelectedIndex > 0 ? _mods[_mod.SelectedIndex - 1].Id : null;
-        var level = _level.SelectedIndex switch { 1 => LogLevel.Warning, 2 => LogLevel.Error, _ => LogLevel.Info };
-        _shown = LogAnalysis.Filter(_all, modId, level, _find.Text, _xmlOnly.Checked);
+        var f = CurrentFilter();
+        _shown = shown ?? LogAnalysis.Filter(_all, f.ModId, f.Level, f.Find, f.XmlOnly);
         _lines.BeginUpdate();
         _lines.SelectedIndices.Clear();
         _lines.VirtualListSize = _shown.Count;

@@ -45,7 +45,7 @@ public sealed partial class MainForm : Form
         {
             if (updatedFrom != null) ShowNote($"Updated from {updatedFrom} to {UpdateCheck.CurrentVersion}.", Tone.Ok);
             await ScanAsync();
-            if (_s.ServerLogs.StartWithApp && ServerLogService.Start(_s, LocalServer) is { } why) ShowNote("The server's log isn't being saved: " + why, Tone.Warn);
+            if (_s.ServerLogs.StartWithApp && await ServerLogService.StartAsync(_s, LocalServer) is { } why) ShowNote("The server's log isn't being saved: " + why, Tone.Warn);
             // A crash is the more urgent of the two notes, so it wins the one line there is.
             if (!await NoteLastCrashAsync()) await NoteGameUpdateAsync();
             ShowWhatsNewAfterUpdate(updatedFrom);
@@ -200,11 +200,23 @@ public sealed partial class MainForm : Form
 
     void OnClosing(object? sender, FormClosingEventArgs e)
     {
-        if (_dirty && e.CloseReason == CloseReason.UserClosing)
+        if (e.CloseReason == CloseReason.UserClosing)
         {
-            var r = MessageBox.Show(this, "You have changes that aren't saved to the game. Save them now?", "Survivor's Toolkit", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-            if (r == DialogResult.Cancel) { e.Cancel = true; _restartAfterUpdate = false; return; }
-            if (r == DialogResult.Yes && !SaveToGame()) { e.Cancel = true; _restartAfterUpdate = false; return; }
+            // Mods half way through moving would be left half moved: close once they are done.
+            if (_busy)
+            {
+                e.Cancel = true;
+                _closeWhenIdle = true;
+                ShowNote("Closing once the mods are done moving...", Tone.Info);
+                return;
+            }
+            if (_dirty)
+            {
+                var r = MessageBox.Show(this, "You have changes that aren't saved to the game. Save them now?", "Survivor's Toolkit", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                if (r == DialogResult.Cancel) { e.Cancel = true; _restartAfterUpdate = false; return; }
+                // Moving the folders (and backing up a save first) can take a while: done in the background, then it closes.
+                if (r == DialogResult.Yes) { e.Cancel = true; _ = SaveThenCloseAsync(); return; }
+            }
         }
         _s.WindowMaximized = WindowState == FormWindowState.Maximized;
         var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;

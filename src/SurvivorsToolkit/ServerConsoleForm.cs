@@ -38,6 +38,8 @@ sealed class ServerConsoleForm : Form
 
     IServerConsole? _console;
     bool _busy, _filling;
+    /// <summary>The window is closing: a connect or command still on its way is dropped when it comes back.</summary>
+    bool _closed;
 
     public ServerConsoleForm(AppSettings s, Action saveSettings, Func<string?> localConfig, Func<bool> startServer, Action openServerLog)
     {
@@ -55,7 +57,7 @@ sealed class ServerConsoleForm : Form
         _connect = SmallBtn("Connect", async (_, _) => await ConnectAsync()).Role(ThemeRole.Primary);
         _disconnect = SmallBtn("Disconnect", (_, _) => Close_(said: "Disconnected."));
         _refresh = SmallBtn("Refresh", async (_, _) => await RefreshAsync());
-        _fromConfig = SmallBtn("Read the server's config", (_, _) => FromLocalConfig());
+        _fromConfig = SmallBtn("Read the server's config", async (_, _) => await FromLocalConfigAsync());
         _send = SmallBtn("Send", async (_, _) => await SendTypedAsync()).Role(ThemeRole.Accent);
 
         var restarts = SmallBtn("Scheduled restarts...", (_, _) => { Keep(); new RestartsForm(_s, _saveSettings, _startServer).Show(this); });
@@ -102,7 +104,7 @@ sealed class ServerConsoleForm : Form
         Fill();
         Offline("Not connected.");
         Theme.Apply(this);
-        FormClosing += (_, _) => { Keep(); _timer.Stop(); _console?.Dispose(); _console = null; };
+        FormClosing += (_, _) => { _closed = true; Keep(); _timer.Stop(); _console?.Dispose(); _console = null; };
     }
 
     void Fill()
@@ -114,7 +116,7 @@ sealed class ServerConsoleForm : Form
         _password.Text = Secrets.Unprotect(t.ProtectedPassword);
         _bloodMoon.Value = Math.Clamp(t.BloodMoonFrequency, 0, 365);
         _filling = false;
-        if (_host.Text.Trim().Length == 0) FromLocalConfig(quiet: true);
+        if (_host.Text.Trim().Length == 0) _ = FromLocalConfigAsync(quiet: true);
     }
 
     /// <summary>Saves what is in the boxes to the settings.</summary>
@@ -150,19 +152,43 @@ sealed class ServerConsoleForm : Form
         await ConnectAsync();
     }
 
-    /// <summary>Fills the boxes from the dedicated server's own serverconfig.xml, when there is one on this PC.</summary>
-    void FromLocalConfig(bool quiet = false)
+    /// <summary>
+    /// Fills the boxes from the dedicated server's own serverconfig.xml, when there is one on this PC. Finding it reads
+    /// Steam's library folders, which can be on a disk that has to spin up, so that and the reading are done off the
+    /// window's thread.
+    /// </summary>
+    async Task FromLocalConfigAsync(bool quiet = false)
     {
-        var path = _localConfig();
-        if (path == null || !File.Exists(path))
+        string? path;
+        Dictionary<string, string>? p = null;
+        Exception? failed = null;
+        try
+        {
+            (path, p, failed) = await Task.Run<(string?, Dictionary<string, string>?, Exception?)>(() =>
+            {
+                var path = _localConfig();
+                if (path == null || !File.Exists(path)) return (null, null, null);
+                try
+                {
+                    return (path, DedicatedServer.ReadConfig(path).GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(g => g.Key, g => g.Last().Value, StringComparer.OrdinalIgnoreCase), null);
+                }
+                catch (Exception e) when (e is FormatException or IOException or UnauthorizedAccessException) { return (path, null, e); }
+            });
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { (path, failed) = (null, null); }
+        if (IsDisposed) return;
+        // At start-up it only fills in a form that is still empty: what was typed meanwhile wins.
+        if (quiet && _host.Text.Trim().Length > 0) return;
+        if (path == null)
         {
             if (!quiet) Error(this, "There is no dedicated server config on this PC to read. Fill the address, port and password in by hand, or pick the server folder in Options.");
             return;
         }
         try
         {
-            var p = DedicatedServer.ReadConfig(path).GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.Last().Value, StringComparer.OrdinalIgnoreCase);
+            if (failed != null) throw failed;
+            if (p == null) return;
             string? V(string k) => p.TryGetValue(k, out var v) && v.Length > 0 ? v : null;
             _filling = true;
             if (_host.Text.Trim().Length == 0) _host.Text = "127.0.0.1";
@@ -193,14 +219,17 @@ sealed class ServerConsoleForm : Form
         try
         {
             var (host, port, password) = (_host.Text.Trim(), (int)_port.Value, _password.Text);
-            _console = await TelnetConsole.ConnectAsync(host, port, password);
+            var console = await TelnetConsole.ConnectAsync(host, port, password);
+            if (_closed) { console.Dispose(); return; }
+            _console = console;
             Write(_console.Banner);
             Busy(false);
             await RefreshAsync();
-            _timer.Enabled = _auto.Checked;
+            if (!_closed) _timer.Enabled = _auto.Checked && _console != null;
         }
         catch (ServerConsoleException e)
         {
+            if (_closed) return;
             Busy(false);
             Offline(e.Message);
             Write("! " + e.Message);
@@ -214,6 +243,7 @@ sealed class ServerConsoleForm : Form
         try
         {
             var status = await ServerStatusReader.QueryAsync(_console, (int)_bloodMoon.Value);
+            if (_closed) return;
             _state.Text = "Up";
             _state.ForeColor = Theme.Of(Tone.Ok);
             _players.Text = status.Players.ToString();
@@ -224,13 +254,14 @@ sealed class ServerConsoleForm : Form
         }
         catch (ServerConsoleException e)
         {
+            if (_closed) return;
             _timer.Stop();
-            _console.Dispose();
+            _console?.Dispose();
             _console = null;
             Offline(e.Message);
             if (!quiet) Write("! " + e.Message);
         }
-        finally { Busy(false); }
+        finally { if (!_closed) Busy(false); }
     }
 
     void FillPlayers(List<PlayerOnServer> players)
@@ -300,6 +331,7 @@ sealed class ServerConsoleForm : Form
         try
         {
             var answer = await _console.SendAsync(command, CancellationToken.None);
+            if (_closed) return;
             Write(answer.Length == 0 ? "(no answer)" : answer);
             Busy(false);
             // A command that changes who is on or what time it is: show it right away.
@@ -307,8 +339,9 @@ sealed class ServerConsoleForm : Form
         }
         catch (ServerConsoleException e)
         {
+            if (_closed) return;
             _timer.Stop();
-            _console.Dispose();
+            _console?.Dispose();
             _console = null;
             Offline(e.Message);
             Write("! " + e.Message);

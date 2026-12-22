@@ -108,14 +108,14 @@ public sealed partial class MainForm
         };
         _serverOptions.Leave += (_, _) => { if (_s.ServerLaunchOptions != _serverOptions.Text.Trim()) { _s.ServerLaunchOptions = _serverOptions.Text.Trim(); SaveSettings(); } };
         _backupConfig.CheckedChanged += (_, _) => { if (_fillingOptions) return; _s.BackupConfigBeforeServer = _backupConfig.Checked; SaveSettings(); };
-        var openConfig = Btn("Open", (_, _) => { if (ServerConfig() is { } p && File.Exists(p)) Ui.Open(this, p); else Error(this, "The config file wasn't found."); });
-        var backupConfig = Btn("Back up now", (_, _) =>
+        var openConfig = Btn("Open", async (_, _) => { if (await ServerConfigAsync() is { } p && File.Exists(p)) Ui.Open(this, p); else Error(this, "The config file wasn't found."); });
+        var backupConfig = Btn("Back up now", async (_, _) =>
         {
-            if (ServerConfig() is not { } p || !File.Exists(p)) { Error(this, "The config file wasn't found."); return; }
+            if (await ServerConfigAsync() is not { } p || !File.Exists(p)) { Error(this, "The config file wasn't found."); return; }
             try { Info(this, "Backed up to " + DedicatedServer.BackupConfig(p, AppSettings.ServerConfigBackupFolder)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Error(this, "Couldn't back it up: " + e.Message); }
         });
-        var restoreConfig = Btn("Restore...", (_, _) => RestoreServerConfig());
+        var restoreConfig = Btn("Restore...", async (_, _) => await RestoreServerConfigAsync());
         var configBackups = Btn("Backups", (_, _) => { Directory.CreateDirectory(AppSettings.ServerConfigBackupFolder); Ui.Open(this, AppSettings.ServerConfigBackupFolder); });
         Tip(_serverOptions, "For example  -port=26901  (the game's startdedicated.bat arguments are always used)");
         stack.Controls.Add(Card("Dedicated server", null,
@@ -150,6 +150,9 @@ public sealed partial class MainForm
         return page;
     }
 
+    /// <summary><see cref="ServerConfig"/> off the window's thread: finding the server reads Steam's library folders.</summary>
+    Task<string?> ServerConfigAsync() => Task.Run(ServerConfig);
+
     string? ServerConfig()
     {
         var install = _scan?.Install ?? SevenDays.Detect(_steam, _s.GameFolder, _s.UserDataFolder);
@@ -174,9 +177,9 @@ public sealed partial class MainForm
         catch (Exception e) when (e is FormatException or IOException or UnauthorizedAccessException) { return e.Message; }
     }
 
-    void RestoreServerConfig()
+    async Task RestoreServerConfigAsync()
     {
-        if (ServerConfig() is not { } path) { Error(this, "No dedicated server found."); return; }
+        if (await ServerConfigAsync() is not { } path) { Error(this, "No dedicated server found."); return; }
         var stem = Path.GetFileNameWithoutExtension(path);
         if (DedicatedServer.ConfigBackups(AppSettings.ServerConfigBackupFolder, stem).Count == 0) { Info(this, $"There are no backups of {Path.GetFileName(path)} yet."); return; }
         using var d = new OpenFileDialog { Title = $"Restore {Path.GetFileName(path)} from a backup", InitialDirectory = AppSettings.ServerConfigBackupFolder, Filter = $"Backups ({stem}-*.xml)|{stem}-*.xml" };
